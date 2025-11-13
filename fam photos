@@ -1,0 +1,315 @@
+// DO Family Photos Site – Next.js + DigitalOcean Spaces + Basic Auth Upload
+// --------------------------------------------------------------
+// Project structure (copy these files into a new repo):
+//  - package.json
+//  - next.config.js
+//  - tsconfig.json
+//  - middleware.ts
+//  - src/lib/s3.ts
+//  - src/pages/index.tsx
+//  - src/pages/admin.tsx
+//  - src/pages/api/list.ts
+//  - src/pages/api/upload.ts
+//  - src/styles/globals.css
+//  - public/favicon.ico (optional)
+// --------------------------------------------------------------
+
+// package.json
+{
+  "name": "do-family-photos",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.669.0",
+    "@aws-sdk/s3-request-presigner": "^3.669.0",
+    "next": "^14.2.10",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "@types/react": "^18.2.66",
+    "typescript": "^5.4.5"
+  }
+}
+
+// next.config.js
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true,
+  images: {
+    remotePatterns: [
+      { protocol: 'https', hostname: '**.digitaloceanspaces.com' },
+      { protocol: 'https', hostname: '**' }
+    ]
+  },
+  output: 'standalone'
+};
+module.exports = nextConfig;
+
+// tsconfig.json
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "lib": ["dom", "dom.iterable", "es2020"],
+    "allowJs": false,
+    "skipLibCheck": true,
+    "strict": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "preserve",
+    "baseUrl": ".",
+    "paths": {
+      "@/lib/*": ["src/lib/*"]
+    }
+  },
+  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx"],
+  "exclude": ["node_modules"]
+}
+
+// src/styles/globals.css
+:root { --maxw: 1200px; }
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; }
+main { max-width: var(--maxw); margin: 0 auto; padding: 24px; }
+header { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+header h1 { margin: 0; font-size: 22px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin-top: 16px; }
+.card { position: relative; border-radius: 14px; overflow: hidden; box-shadow: 0 6px 20px rgba(0,0,0,0.08); background: #fff; }
+.card img { width: 100%; height: 220px; object-fit: cover; display: block; }
+.card button { position: absolute; bottom: 8px; right: 8px; padding: 6px 10px; border-radius: 999px; border: 1px solid rgba(0,0,0,0.1); background: rgba(255,255,255,0.85); backdrop-filter: blur(6px); cursor: pointer; }
+.lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.9); display: none; align-items: center; justify-content: center; padding: 24px; }
+.lightbox.open { display: flex; }
+.lightbox img { max-width: 95vw; max-height: 85vh; border-radius: 12px; }
+footer { margin-top: 32px; color: #666; font-size: 13px; text-align:center; }
+button.primary { padding: 10px 14px; border-radius: 12px; border: 1px solid rgba(0,0,0,0.1); background: #111; color: #fff; cursor: pointer; }
+
+// middleware.ts (Basic Auth for /admin and /api/upload)
+import { NextRequest, NextResponse } from 'next/server';
+
+export function middleware(req: NextRequest) {
+  const url = new URL(req.url);
+  const protectedPaths = ['/admin', '/api/upload'];
+  if (!protectedPaths.some(p => url.pathname.startsWith(p))) return NextResponse.next();
+
+  const auth = req.headers.get('authorization');
+  const user = process.env.ADMIN_USER || 'admin';
+  const pass = process.env.ADMIN_PASSWORD || '';
+
+  if (!pass) {
+    return new NextResponse('ADMIN_PASSWORD not set', { status: 500 });
+  }
+
+  if (!auth || !auth.startsWith('Basic ')) {
+    return new NextResponse('Authentication required', {
+      status: 401,
+      headers: { 'WWW-Authenticate': 'Basic realm="Family Gallery"' }
+    });
+  }
+
+  const [, b64] = auth.split(' ');
+  const [u, p] = atob(b64).split(':');
+  if (u === user && p === pass) return NextResponse.next();
+
+  return new NextResponse('Unauthorized', { status: 401, headers: { 'WWW-Authenticate': 'Basic realm="Family Gallery"' } });
+}
+
+export const config = { matcher: ['/admin', '/api/upload'] };
+
+// src/lib/s3.ts
+import { S3Client, ListObjectsV2Command, PutObjectCommand } from '@aws-sdk/client-s3';
+
+const endpoint = process.env.SPACES_ENDPOINT || 'https://nyc3.digitaloceanspaces.com';
+const region = process.env.SPACES_REGION || 'nyc3';
+const bucket = process.env.SPACES_BUCKET!;
+
+export const s3 = new S3Client({
+  region,
+  endpoint,
+  forcePathStyle: false,
+  credentials: {
+    accessKeyId: process.env.SPACES_KEY!,
+    secretAccessKey: process.env.SPACES_SECRET!,
+  }
+});
+
+export async function listPhotos(prefix = 'photos/') {
+  const data = await s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix }));
+  const base = process.env.PUBLIC_ASSET_BASE_URL || `${endpoint.replace('https://', `https://${bucket}.`)}`;
+  const items = (data.Contents || [])
+    .filter(obj => obj.Key && !obj.Key.endsWith('/'))
+    .map(obj => ({
+      key: obj.Key!,
+      url: `${base}/${obj.Key}`,
+      size: obj.Size || 0,
+      lastModified: obj.LastModified?.toISOString() || ''
+    }))
+    .sort((a, b) => (a.lastModified < b.lastModified ? 1 : -1));
+  return items;
+}
+
+export async function putPhoto(key: string, contentType: string, body: Buffer | Uint8Array | Blob | string) {
+  await s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: body as any, ACL: 'public-read', ContentType: contentType }));
+}
+
+// src/pages/api/list.ts
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { listPhotos } from '@/lib/s3';
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  try {
+    const prefix = (req.query.prefix as string) || 'photos/';
+    const items = await listPhotos(prefix);
+    res.status(200).json({ items });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message || 'Failed to list photos' });
+  }
+}
+
+// src/pages/api/upload.ts
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { putPhoto } from '@/lib/s3';
+
+export const config = { api: { bodyParser: { sizeLimit: '25mb' } } };
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+  try {
+    const { name } = req.query; // optional ?name=myphoto.jpg for a fixed name
+    const contentType = req.headers['content-type'] || 'application/octet-stream';
+
+    // Expect raw binary body (fetch with body: file)
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const buffer = Buffer.concat(chunks);
+
+    const safeName = typeof name === 'string' && name.length > 0 ? name : `photo_${Date.now()}.jpg`;
+    const key = `photos/${safeName}`;
+    await putPhoto(key, contentType, buffer);
+
+    res.status(200).json({ ok: true, key });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message || 'Upload failed' });
+  }
+}
+
+// src/pages/index.tsx
+import React, { useEffect, useState } from 'react';
+import Head from 'next/head';
+import '../styles/globals.css';
+
+type Item = { key: string; url: string; size: number; lastModified: string };
+
+export default function Home() {
+  const [items, setItems] = useState<Item[]>([]);
+  const [lightbox, setLightbox] = useState<string | null>(null);
+
+  useEffect(() => {
+    (async () => {
+      const r = await fetch('/api/list');
+      const data = await r.json();
+      setItems(data.items || []);
+    })();
+  }, []);
+
+  return (
+    <>
+      <Head>
+        <title>Family Gallery</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+      </Head>
+      <main>
+        <header>
+          <h1>Family Gallery</h1>
+          <a className="primary" href="/admin">Upload</a>
+        </header>
+        <section className="grid">
+          {items.map((it) => (
+            <div className="card" key={it.key}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={it.url} alt={it.key.split('/').pop() || 'photo'} onClick={() => setLightbox(it.url)} />
+              <button onClick={() => setLightbox(it.url)}>View</button>
+            </div>
+          ))}
+        </section>
+        <div className={`lightbox ${lightbox ? 'open' : ''}`} onClick={() => setLightbox(null)}>
+          {lightbox && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={lightbox} alt="full" />
+          )}
+        </div>
+        <footer>© {new Date().getFullYear()} The Family</footer>
+      </main>
+    </>
+  );
+}
+
+// src/pages/admin.tsx
+import React, { useRef, useState } from 'react';
+import Head from 'next/head';
+import '../styles/globals.css';
+
+export default function Admin() {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [msg, setMsg] = useState('');
+
+  async function handleUpload() {
+    const f = inputRef.current?.files?.[0];
+    if (!f) return;
+    setUploading(true);
+    setMsg('');
+    try {
+      const res = await fetch(`/api/upload?name=${encodeURIComponent(f.name)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': f.type || 'application/octet-stream' },
+        body: f
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Upload failed');
+      setMsg('Uploaded! Go back to home to see it.');
+    } catch (e: any) {
+      setMsg(e.message);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  return (
+    <>
+      <Head>
+        <title>Admin Upload</title>
+      </Head>
+      <main>
+        <header>
+          <h1>Upload Photo</h1>
+          <a className="primary" href="/">Home</a>
+        </header>
+        <p>This page is protected with Basic Auth via middleware. Use your ADMIN credentials.</p>
+        <input type="file" accept="image/*" ref={inputRef} />
+        <div style={{ height: 12 }} />
+        <button className="primary" onClick={handleUpload} disabled={uploading}>{uploading ? 'Uploading…' : 'Upload'}</button>
+        {msg && (<p>{msg}</p>)}
+      </main>
+    </>
+  );
+}
+
+// .env (example – set in App Platform as ENV VARS)
+// SPACES_ENDPOINT=https://nyc3.digitaloceanspaces.com
+// SPACES_REGION=nyc3
+// SPACES_BUCKET=family-photos
+// SPACES_KEY=DO00EXAMPLE
+// SPACES_SECRET=xxxxxxxxxxxxxxxxxxxx
+// PUBLIC_ASSET_BASE_URL=https://family-photos.nyc3.cdn.digitaloceanspaces.com  // or your CDN CNAME
+// ADMIN_USER=admin
+// ADMIN_PASSWORD=choose-a-strong-password
